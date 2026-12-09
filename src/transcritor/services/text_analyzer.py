@@ -1,11 +1,15 @@
 import json
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
+
+from pydantic import BaseModel, ValidationError
 
 from transcritor.models.domain import AllowedLLMModel, TranscriptChunk
 from transcritor.models.llm_schemas import ChunkAnalysisResult, FinalOrganizedNotes
 from transcritor.services.timeline_merger import format_timestamp
+
+TModel = TypeVar("TModel", bound=BaseModel)
 
 
 class OllamaTextAnalyzer:
@@ -58,6 +62,60 @@ class OllamaTextAnalyzer:
             cache_path.read_text(encoding="utf-8")
         )
 
+    def _chat_structured(
+        self,
+        *,
+        model: AllowedLLMModel,
+        system_prompt: str,
+        user_prompt: str,
+        schema_model: type[TModel],
+        keep_alive: int | None = None,
+        max_attempts: int = 3,
+    ) -> TModel:
+        client = self._get_client()
+        schema = schema_model.model_json_schema()
+        last_exc: ValidationError | None = None
+
+        for attempt in range(max_attempts):
+            temperature = (
+                self._temperature
+                if attempt == 0
+                else min(0.7, round(self._temperature + 0.15 * attempt, 2))
+            )
+            repeat_penalty = round(1.1 + 0.1 * attempt, 2)
+            prompt = (
+                user_prompt
+                if attempt == 0
+                else (
+                    f"{user_prompt}\n\n"
+                    "IMPORTANTE: Seja conciso, evite repeticoes e retorne um JSON valido completo."
+                )
+            )
+            chat_kwargs: dict[str, Any] = {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": prompt},
+                ],
+                "format": schema,
+                "options": {
+                    "num_ctx": self._num_ctx,
+                    "temperature": temperature,
+                    "repeat_penalty": repeat_penalty,
+                },
+            }
+            if keep_alive is not None:
+                chat_kwargs["keep_alive"] = keep_alive
+
+            response = client.chat(**chat_kwargs)
+            try:
+                return schema_model.model_validate_json(response.message.content)
+            except ValidationError as exc:
+                last_exc = exc
+
+        assert last_exc is not None
+        raise last_exc
+
     def analyze_chunk(
         self, chunk: TranscriptChunk, save_json_dir: Path
     ) -> ChunkAnalysisResult:
@@ -83,22 +141,12 @@ class OllamaTextAnalyzer:
             f"TRANSCRICAO DO TRECHO:\n{chunk_text}"
         )
 
-        client = self._get_client()
-        response = client.chat(
+        result = self._chat_structured(
             model=self._chunk_cleaner_model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            format=ChunkAnalysisResult.model_json_schema(),
-            options={
-                "num_ctx": self._num_ctx,
-                "temperature": self._temperature,
-            },
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            schema_model=ChunkAnalysisResult,
         )
-
-        raw_content = response.message.content
-        result = ChunkAnalysisResult.model_validate_json(raw_content)
         if result.chunk_index != chunk.chunk_index or not result.time_range_label:
             result = result.model_copy(
                 update={
@@ -130,19 +178,10 @@ class OllamaTextAnalyzer:
             f"ANALISES DOS BLOCOS:\n{chunks_payload}"
         )
 
-        client = self._get_client()
-        response = client.chat(
+        return self._chat_structured(
             model=self._topic_organizer_model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            format=FinalOrganizedNotes.model_json_schema(),
-            options={
-                "num_ctx": self._num_ctx,
-                "temperature": self._temperature,
-            },
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            schema_model=FinalOrganizedNotes,
             keep_alive=0,
         )
-
-        return FinalOrganizedNotes.model_validate_json(response.message.content)

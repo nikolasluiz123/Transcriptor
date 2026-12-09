@@ -325,3 +325,50 @@ def test_whisper_transcriber_loads_16k_wav_as_float32_ndarray(tmp_path: Path) ->
         wf.writeframes(b"\x00\x00" * 100)
     with pytest.raises(ValueError, match="WAV esperado em 16kHz mono 16-bit PCM"):
         transcriber.transcribe_channel(bad_wav, "VOCE")
+
+
+def test_ollama_analyzer_retries_on_truncated_json(tmp_path: Path) -> None:
+    import pytest
+    from pydantic import ValidationError
+
+    calls: list[dict] = []
+
+    class TruncatedThenValidClient:
+        def chat(self, **kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                # Simula JSON truncado por limite de contexto/repeticao
+                return SimpleNamespace(
+                    message=SimpleNamespace(
+                        content='{"chunk_index": 1, "time_range_label": "00:00 - 00:10", "cleaned_narrative": "texto cortado'
+                    )
+                )
+            payload = ChunkAnalysisResult(
+                chunk_index=1,
+                time_range_label="00:00 - 00:10",
+                cleaned_narrative="Narrativa limpa.",
+                subtopics=[],
+            ).model_dump_json()
+            return SimpleNamespace(message=SimpleNamespace(content=payload))
+
+    chunk_file = tmp_path / "chunk_001_00m00s-00m10s.txt"
+    chunk_file.write_text("[00:00 - 00:10] VOCE: Teste.\n", encoding="utf-8")
+    chunks = TranscriptChunker().load_existing_chunks(tmp_path)
+
+    analyzer = OllamaTextAnalyzer(client=TruncatedThenValidClient())
+    result = analyzer.analyze_chunk(chunks[0], tmp_path)
+
+    assert result.cleaned_narrative == "Narrativa limpa."
+    assert len(calls) == 2
+    assert calls[0]["options"]["temperature"] == 0.1
+    assert calls[0]["options"]["repeat_penalty"] == 1.1
+    assert calls[1]["options"]["temperature"] > calls[0]["options"]["temperature"]
+    assert calls[1]["options"]["repeat_penalty"] > calls[0]["options"]["repeat_penalty"]
+
+    class AlwaysInvalidClient:
+        def chat(self, **kwargs):
+            return SimpleNamespace(message=SimpleNamespace(content='{"chunk_index": 1'))
+
+    analyzer_fail = OllamaTextAnalyzer(client=AlwaysInvalidClient())
+    with pytest.raises(ValidationError):
+        analyzer_fail.analyze_chunk(chunks[0], tmp_path / "fail")
